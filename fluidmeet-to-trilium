@@ -2,14 +2,16 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Add a Claude summary of each new FluidVoice meeting to that day's Trilium day note.
+"""Add an AI summary of each new FluidVoice meeting to that day's Trilium day note.
 
 Each summary is a collapsible section appended to the end of the day note.
 Meetings that are already in the day note, or listed in the state file, are skipped.
 
 Settings (environment variables, all optional):
   TRILIUM_URL       Trilium ETAPI base URL (default http://localhost:37840)
-  FLUIDMEET_MODEL   Claude model alias for summaries (default: Claude Code's default)
+  FLUIDMEET_AGENT   "claude" (Claude Code) or "codex" (Codex CLI) writes the summaries
+                    (default: claude if it is installed, otherwise codex)
+  FLUIDMEET_MODEL   Model for summaries (default: the agent's own default)
   FLUIDMEET_SINCE   How far back to look for meetings (default 7d)
   FLUIDMEET_MIN_AGE_MIN  Minutes to wait after a meeting ends, so you can rename speakers (default 10)
 
@@ -27,14 +29,15 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 FLUIDVOICE = "/Applications/FluidVoice.app/Contents/Helpers/fluidvoice"
-CLAUDE = str(Path.home() / ".local/bin/claude")
 TRILIUM_URL = os.environ.get("TRILIUM_URL", "http://localhost:37840").rstrip("/")
 STATE_FILE = Path.home() / ".local/state/fluidmeet-to-trilium/done.json"
 SINCE = os.environ.get("FLUIDMEET_SINCE", "7d")
@@ -116,25 +119,67 @@ def transcript(meeting_id: str) -> str:
     ).stdout
 
 
-def summarize(text: str) -> dict:
+def find_agent() -> tuple[str, str]:
+    """Return the agent name and the path of its command."""
+    search = os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local/bin"), "/opt/homebrew/bin"])
+    name = os.environ.get("FLUIDMEET_AGENT", "").lower()
+    for candidate in [name] if name else ["claude", "codex"]:
+        if candidate not in ("claude", "codex"):
+            raise SystemExit(f'FLUIDMEET_AGENT must be "claude" or "codex", not "{candidate}"')
+        if path := shutil.which(candidate, path=search):
+            return candidate, path
+    raise SystemExit(f"{name or 'claude or codex'} not found on PATH")
+
+
+def run_claude(path: str, text: str, model: str | None) -> str:
+    # No tools, MCP servers or hooks: the model only reads the transcript and writes text.
     cmd = [
-        CLAUDE, "-p", PROMPT,
+        path, "-p", PROMPT,
         "--output-format", "json",
         "--tools", "",
         "--strict-mcp-config",
         "--no-session-persistence",
         "--settings", '{"disableAllHooks": true}',
     ]
-    if model := os.environ.get("FLUIDMEET_MODEL"):
+    if model:
         cmd += ["--model", model]
     proc = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=900)
     if proc.returncode != 0:
         raise RuntimeError(f"claude exited {proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()}")
-    result = json.loads(proc.stdout)["result"].strip()
+    return json.loads(proc.stdout)["result"]
+
+
+def run_codex(path: str, text: str, model: str | None) -> str:
+    # Codex cannot turn off its shell tool, so it runs in an empty folder with the
+    # read-only sandbox (no writes, no network) and without MCP servers.
+    with tempfile.TemporaryDirectory() as work:
+        out = Path(work) / "summary.txt"
+        cmd = [
+            path, "exec",
+            "--sandbox", "read-only",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "-c", "mcp_servers={}",
+            "-C", work,
+            "-o", str(out),
+        ]
+        if model:
+            cmd += ["--model", model]
+        cmd.append(PROMPT)  # the transcript on stdin is added after the prompt
+        proc = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=900)
+        if proc.returncode != 0:
+            raise RuntimeError(f"codex exited {proc.returncode}: {proc.stderr.strip()[-2000:]}")
+        return out.read_text()
+
+
+def summarize(text: str, agent: tuple[str, str]) -> dict:
+    name, path = agent
+    model = os.environ.get("FLUIDMEET_MODEL")
+    result = (run_claude if name == "claude" else run_codex)(path, text, model).strip()
     result = re.sub(r"^```(?:json)?\s*|\s*```$", "", result)
     summary = json.loads(result[result.index("{"): result.rindex("}") + 1])
     if not summary.get("html"):
-        raise RuntimeError("Claude returned no notes")
+        raise RuntimeError(f"{name} returned no notes")
     return summary
 
 
@@ -151,6 +196,7 @@ def section(meeting_id: str, title: str, notes_html: str, start, end) -> str:
 def main() -> int:
     dry_run = "--dry-run" in sys.argv
     done = set(json.loads(STATE_FILE.read_text())) if STATE_FILE.exists() else set()
+    agent = find_agent()
     token = None if dry_run else etapi_token()
 
     if not dry_run:
@@ -175,7 +221,7 @@ def main() -> int:
 
         day = (start or now).date().isoformat()
         try:
-            summary = summarize(transcript(meeting_id))
+            summary = summarize(transcript(meeting_id), agent)
             title = m.get("title") or summary.get("title") or "Meeting"
             block = section(meeting_id, title, summary["html"], start, end)
             if dry_run:
