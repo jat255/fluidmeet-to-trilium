@@ -1,5 +1,5 @@
 #!/bin/bash
-# Link the script into ~/.local/bin and load the launchd job that runs it every 15 minutes.
+# Link the script into ~/.local/bin and load the launchd job that runs it every 5 minutes.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")" && pwd)"

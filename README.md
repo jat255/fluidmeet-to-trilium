@@ -2,7 +2,7 @@
 
 Adds an AI summary of each [FluidVoice](https://github.com/altic-dev/Fluid-oss) meeting to that day's [Trilium](https://github.com/TriliumNext/Trilium) day note.
 
-Every 15 minutes, a launchd job checks for finished meetings. For each new one, it sends the transcript to Claude Code or Codex and appends the summary to the end of the day note as a collapsible section. If the day note does not exist yet, Trilium creates it in your journal, the same way the "Today's Journal Note" button does.
+Every 5 minutes, a launchd job checks for finished meetings. For each new one, it sends the transcript to Claude Code or Codex and appends the summary to the end of the day note as a collapsible section. If the day note does not exist yet, Trilium creates it in your journal, the same way the "Today's Journal Note" button does.
 
 Everything except the summary request stays on your Mac: FluidVoice records and transcribes locally, and Trilium is the desktop app.
 
