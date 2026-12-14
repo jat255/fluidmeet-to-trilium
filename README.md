@@ -1,0 +1,51 @@
+# fluidmeet-to-trilium
+
+Adds a Claude-written summary of each [FluidVoice](https://github.com/altic-dev/Fluid-oss) meeting to that day's [Trilium](https://github.com/TriliumNext/Trilium) day note.
+
+Every 15 minutes, a launchd job checks for finished meetings. For each new one, it sends the transcript to Claude Code and appends the summary to the end of the day note as a collapsible section. If the day note does not exist yet, Trilium creates it in your journal, the same way the "Today's Journal Note" button does.
+
+Everything except the Claude call stays on your Mac: FluidVoice records and transcribes locally, and Trilium is the desktop app.
+
+## Requirements
+
+- macOS on Apple Silicon, with FluidVoice in `/Applications` and meeting sharing turned on (FluidMeet settings → Integrations)
+- Trilium desktop app, running when the job runs
+- [Claude Code](https://docs.claude.com/en/docs/claude-code) at `~/.local/bin/claude`, signed in
+- [uv](https://docs.astral.sh/uv/) on the `PATH` set in the launchd plist (`/opt/homebrew/bin` by default)
+
+## Install
+
+1. In Trilium, create a token (Options → ETAPI → Create new ETAPI token) and save it in Keychain:
+
+   ```sh
+   security add-generic-password -U -a "$USER" -s trilium-etapi -l "Trilium ETAPI token" -w
+   ```
+
+   The command prompts for the token.
+
+2. Run `./install.sh`. It links the script into `~/.local/bin` and loads the launchd job.
+
+To stop the job: `launchctl bootout gui/$(id -u)/local.fluidmeet-to-trilium`.
+
+## Use
+
+- `fluidmeet-to-trilium` processes new meetings now.
+- `fluidmeet-to-trilium --dry-run` prints the summaries and changes nothing.
+- The log is `~/Library/Logs/fluidmeet-to-trilium.log`.
+
+Settings are environment variables, listed at the top of [`fluidmeet-to-trilium`](fluidmeet-to-trilium). To set them for the scheduled job, add them to `EnvironmentVariables` in [the plist template](launchd/local.fluidmeet-to-trilium.plist.in) and run `./install.sh` again.
+
+## Behavior
+
+- A meeting is summarized 10 minutes after it ends, so you can fix speaker names in FluidVoice first.
+- Each meeting is added once. The script records finished meetings in `~/.local/state/fluidmeet-to-trilium/done.json`, and skips a meeting whose id is already in the day note. A summary you delete from Trilium is not added again.
+- When Claude or Trilium fails, the meeting is retried on the next run. Other meetings are not affected.
+- A meeting goes in the day note for the day it started.
+- The summary is a record of what was said. The Claude call has no tools, MCP servers, or hooks, so text in a transcript cannot make it do anything other than write the summary.
+
+## Known limits
+
+- Trilium's API replaces a note's whole content, so the script reads the day note, adds the summary, and saves it. An edit you make to that day note at the same moment can be lost.
+- A meeting that always fails is retried every run, with a new Claude call each time.
+- Changes made in FluidVoice after a summary is added (speaker names, notes) do not update Trilium.
+- Only meetings from the last 7 days are checked. Run once with `FLUIDMEET_SINCE=30d` to catch up after a long gap.
