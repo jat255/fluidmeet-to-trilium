@@ -216,6 +216,8 @@ def main() -> int:
             continue
         start = parse_time(m.get("startedAt") or m.get("date"))
         end = parse_time(m.get("endedAt"))
+        if not end and start and m.get("durationSeconds"):
+            end = start + dt.timedelta(seconds=float(m["durationSeconds"]))
         if end and now - end < MIN_AGE:
             continue
 
