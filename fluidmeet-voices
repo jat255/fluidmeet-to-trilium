@@ -1,0 +1,271 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["sherpa-onnx", "numpy"]
+# ///
+"""Voiceprints for speakers you named in FluidVoice, used to name speakers in new meetings.
+
+A voiceprint is a list of 256 numbers computed from a few seconds of someone's speech.
+The store keeps only these numbers, never audio. Everything runs on this Mac.
+
+Commands:
+  fluidmeet-voices learn [MEETING_ID ...]   compute voiceprints for the named speakers in these
+                                            meetings (default: every meeting that still has audio)
+                                            and replace those meetings' earlier voiceprints
+  fluidmeet-voices match MEETING_ID         print JSON: unnamed speaker label -> {name, score, margin}
+  fluidmeet-voices people                   list stored people, meetings, and how consistent they are
+  fluidmeet-voices forget NAME              remove a person's voiceprints
+
+Audio comes from FluidVoice's Meetings folder, which FluidVoice deletes after the
+"Keep recordings" period (7 days by default). Learn from a meeting before that.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import wave
+from pathlib import Path
+
+import numpy as np
+
+FLUIDVOICE = "/Applications/FluidVoice.app/Contents/Helpers/fluidvoice"
+MEETINGS = Path.home() / "Library/Application Support/FluidVoice/Meetings"
+DATA = Path.home() / ".local/share/fluidmeet-to-trilium"
+MODEL = DATA / "models/wespeaker_en_voxceleb_resnet34.onnx"
+MODEL_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx"
+STORE = DATA / "voices.json"
+
+SAMPLE_RATE = 16000
+MIN_TURN_SECONDS = 3.0  # shorter turns give unreliable voiceprints
+MAX_TURNS = 20  # longest turns per speaker per meeting
+KEEP_SIMILARITY = 0.5  # a turn less similar than this to the person's voice is left out
+MATCH_SCORE = 0.70  # tested: the same person scored 0.85-0.99, different people 0.48 or lower
+MATCH_MARGIN = 0.25  # the best match must beat the second best by this much
+UNNAMED = re.compile(r"^Speaker \d+$")
+
+
+def unit(v) -> np.ndarray:
+    v = np.asarray(v, dtype=np.float32)
+    return v / np.linalg.norm(v)
+
+
+def centroid(vectors) -> np.ndarray:
+    return unit(np.mean(np.asarray(vectors), axis=0))
+
+
+def seconds(t: dict) -> float:
+    return t["value"] / t["timescale"]
+
+
+class Extractor:
+    def __init__(self):
+        import sherpa_onnx
+
+        if not MODEL.exists():
+            MODEL.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["curl", "-fsSL", "-o", str(MODEL), MODEL_URL], check=True)
+        config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(MODEL), num_threads=4)
+        self.extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
+
+    def __call__(self, audio: np.ndarray) -> np.ndarray:
+        stream = self.extractor.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, audio)
+        stream.input_finished()
+        return unit(self.extractor.compute(stream))
+
+
+def meeting_ids(prefixes: list[str]) -> list[str]:
+    out = subprocess.run([FLUIDVOICE, "meet", "list", "--since", "60d", "--json"], check=True, capture_output=True, text=True).stdout
+    ids = [m["id"] for m in json.loads(out or "[]")]
+    if not prefixes:
+        return [i for i in ids if (MEETINGS / i / "tracks").exists()]
+    found = []
+    for p in prefixes:
+        matches = [i for i in ids if i.upper().startswith(p.upper())]
+        if len(matches) != 1:
+            raise SystemExit(f"{p}: {'no meeting' if not matches else 'more than one meeting'} with this id")
+        found.append(matches[0])
+    return found
+
+
+def load_track(meeting_dir: Path, track: dict, start: float, tmp: Path) -> np.ndarray | None:
+    """One track as 16 kHz mono, with each 60 s chunk placed at its time in the meeting."""
+    parts = []
+    for chunk in track["chunks"]:
+        src = meeting_dir / chunk["relativeFilePath"]
+        if not src.exists():
+            continue
+        wav = tmp / "chunk.wav"
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", f"LEI16@{SAMPLE_RATE}", "-c", "1", str(src), str(wav)], check=True)
+        with wave.open(str(wav)) as w:
+            samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+        offset = max(0, int(round((seconds(chunk["presentationStart"]) - start) * SAMPLE_RATE)))
+        parts.append((offset, samples))
+    if not parts:
+        return None
+    audio = np.zeros(max(o + len(s) for o, s in parts), dtype=np.float32)
+    for offset, samples in parts:
+        audio[offset: offset + len(samples)] = samples
+    return audio
+
+
+def speaker_turn_voiceprints(meeting_id: str, extract: Extractor, names: set[str] | None = None) -> dict[str, list[np.ndarray]]:
+    """Voiceprints of each speaker's longest turns. names limits which speakers to compute."""
+    meeting_dir = MEETINGS / meeting_id
+    session = json.loads((meeting_dir / "session.json").read_text())
+    tracks_of: dict[str, set[str]] = {}
+    for sp in session["speakers"]:
+        tracks_of.setdefault(sp["displayName"], set()).add(sp["trackKind"])
+    shown = json.loads(subprocess.run([FLUIDVOICE, "meet", "show", meeting_id, "--json"], check=True, capture_output=True, text=True).stdout)
+
+    turns: dict[str, list[dict]] = {}
+    for t in shown["turns"]:
+        if t["endSeconds"] - t["startSeconds"] >= MIN_TURN_SECONDS and (names is None or t["speaker"] in names):
+            turns.setdefault(t["speaker"], []).append(t)
+
+    start = seconds(session["timebase"]["firstPresentationTime"])
+    audio = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for track in session["audioTracks"]:
+            if any(track["kind"] in tracks_of.get(n, ()) for n in turns):
+                audio[track["kind"]] = load_track(meeting_dir, track, start, Path(tmp))
+
+    out = {}
+    for name, ts in turns.items():
+        kinds = tracks_of.get(name, set())
+        if len(kinds) != 1:
+            print(f"  {name}: skipped, this name is on {'both tracks' if kinds else 'no track'}", file=sys.stderr)
+            continue
+        track_audio = audio.get(next(iter(kinds)))
+        if track_audio is None:
+            continue
+        ts = sorted(ts, key=lambda t: t["startSeconds"] - t["endSeconds"])[:MAX_TURNS]
+        out[name] = [
+            extract(track_audio[int(t["startSeconds"] * SAMPLE_RATE): int(t["endSeconds"] * SAMPLE_RATE)])
+            for t in ts
+        ]
+    return out
+
+
+def load_store() -> dict:
+    if STORE.exists():
+        return json.loads(STORE.read_text())
+    return {"model": MODEL.name, "people": {}}
+
+
+def save_store(store: dict) -> None:
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    STORE.write_text(json.dumps(store))
+
+
+def learn(prefixes: list[str]) -> None:
+    ids = meeting_ids(prefixes)
+    extract = Extractor()
+    store = load_store()
+    people: dict = store["people"]
+
+    new: dict[str, dict[str, list[np.ndarray]]] = {}  # meeting -> name -> turn voiceprints
+    for meeting_id in ids:
+        print(f"{meeting_id[:8]}: reading audio", file=sys.stderr)
+        named = speaker_turn_voiceprints(meeting_id, extract)
+        new[meeting_id] = {n: v for n, v in named.items() if not UNNAMED.match(n)}
+
+    # Each person's voice from every meeting being kept or learned, to check new turns against.
+    for meeting_id in ids:
+        for name in people:
+            people[name] = [s for s in people[name] if s["meeting"] != meeting_id]
+    voices: dict[str, list[np.ndarray]] = {n: [unit(s["v"]) for s in samples] for n, samples in people.items()}
+    for meeting_id, named in new.items():
+        for name, vectors in named.items():
+            voices.setdefault(name, []).extend(vectors)
+
+    for meeting_id, named in new.items():
+        for name, vectors in named.items():
+            # Compare against the person's voice in other meetings when there is any, else this meeting.
+            elsewhere = [unit(s["v"]) for s in people.get(name, [])] + [
+                v for other, n2 in new.items() if other != meeting_id for v in n2.get(name, [])
+            ]
+            reference = centroid(elsewhere or vectors)
+            kept = [v for v in vectors if float(v @ reference) >= KEEP_SIMILARITY]
+            dropped = len(vectors) - len(kept)
+            note = f", left out {dropped} that sound like someone else" if dropped else ""
+            print(f"  {meeting_id[:8]} {name}: {len(kept)} turns{note}", file=sys.stderr)
+            people.setdefault(name, []).extend(
+                {"meeting": meeting_id, "v": [round(float(x), 5) for x in v]} for v in kept
+            )
+    store["people"] = {n: s for n, s in people.items() if s}
+    save_store(store)
+
+
+def match(prefix: str) -> dict:
+    (meeting_id,) = meeting_ids([prefix])
+    people = load_store()["people"]
+    if not people:
+        return {}
+    shown = json.loads(subprocess.run([FLUIDVOICE, "meet", "show", meeting_id, "--json"], check=True, capture_output=True, text=True).stdout)
+    unnamed = {s for s in shown["speakers"] if UNNAMED.match(s)}
+    named_here = set(shown["speakers"]) - unnamed
+    if not unnamed:
+        return {}
+    voices = {n: centroid([s["v"] for s in samples]) for n, samples in people.items() if n not in named_here}
+    if not voices:
+        return {}
+    result = {}
+    claimed: dict[str, tuple[str, float]] = {}
+    for label, vectors in speaker_turn_voiceprints(meeting_id, Extractor(), unnamed).items():
+        scores = sorted(((float(centroid(vectors) @ v), n) for n, v in voices.items()), reverse=True)
+        best, name = scores[0]
+        margin = best - (scores[1][0] if len(scores) > 1 else 0.0)
+        if best >= MATCH_SCORE and margin >= MATCH_MARGIN:
+            # Two speakers matching one person: only the closer one gets the name.
+            if name in claimed and claimed[name][1] >= best:
+                continue
+            if name in claimed:
+                result.pop(claimed[name][0], None)
+            claimed[name] = (label, best)
+            result[label] = {"name": name, "score": round(best, 2), "margin": round(margin, 2)}
+    return result
+
+
+def report() -> None:
+    people = load_store()["people"]
+    for name, samples in sorted(people.items()):
+        by_meeting: dict[str, list] = {}
+        for s in samples:
+            by_meeting.setdefault(s["meeting"], []).append(s["v"])
+        cents = {m: centroid(v) for m, v in by_meeting.items()}
+        pairs = [float(cents[a] @ cents[b]) for i, a in enumerate(cents) for b in list(cents)[i + 1:]]
+        agreement = f"agreement between meetings {min(pairs):.2f}-{max(pairs):.2f}" if pairs else "one meeting"
+        print(f"{name}: {len(samples)} turns from {len(by_meeting)} meeting{'s' if len(by_meeting) != 1 else ''} ({', '.join(m[:8] for m in by_meeting)}); {agreement}")
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    command, rest = args[0], args[1:]
+    if command == "learn":
+        learn(rest)
+        report()
+    elif command == "match" and len(rest) == 1:
+        print(json.dumps(match(rest[0]), indent=1))
+    elif command == "people":
+        report()
+    elif command == "forget" and len(rest) == 1:
+        store = load_store()
+        if store["people"].pop(rest[0], None) is None:
+            raise SystemExit(f"no voiceprints for {rest[0]}")
+        save_store(store)
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

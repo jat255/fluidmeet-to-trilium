@@ -35,6 +35,17 @@ To stop the job: `launchctl bootout gui/$(id -u)/local.fluidmeet-to-trilium`.
 
 Settings are environment variables, listed at the top of [`fluidmeet-to-trilium`](fluidmeet-to-trilium). To set them for the scheduled job, add them to `EnvironmentVariables` in [the plist template](launchd/local.fluidmeet-to-trilium.plist.in) and run `./install.sh` again.
 
+## Voiceprints
+
+[`fluidmeet-voices`](fluidmeet-voices) computes voiceprints (256 numbers per few seconds of speech, never audio) for the speakers you named in FluidVoice, with the [WeSpeaker](https://github.com/wenet-e2e/wespeaker) model through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). Everything runs on your Mac. It reads audio from FluidVoice's Meetings folder, so it works only while FluidVoice keeps the audio (FluidMeet settings → Keep recordings, 7 days by default).
+
+- `fluidmeet-voices learn [MEETING_ID ...]` learns from these meetings, or from every meeting that still has audio. Learning a meeting again replaces its earlier voiceprints, so run it after you rename speakers. Turns that do not sound like the same person in your other meetings are left out.
+- `fluidmeet-voices match MEETING_ID` prints which unnamed speakers sound like a known person.
+- `fluidmeet-voices people` lists the people it knows and how well their voiceprints agree between meetings.
+- `fluidmeet-voices forget NAME` removes a person.
+
+The store is `~/.local/share/fluidmeet-to-trilium/voices.json`.
+
 ## Behavior
 
 - A meeting is summarized 10 minutes after it ends, so you can fix speaker names in FluidVoice first.
