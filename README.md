@@ -31,6 +31,7 @@ To stop the job: `launchctl bootout gui/$(id -u)/local.fluidmeet-to-trilium`.
 
 - `fluidmeet-to-trilium` processes new meetings now.
 - `fluidmeet-to-trilium --dry-run` prints the summaries and changes nothing.
+- `fluidmeet-to-trilium --redo ID [ID ...]` writes these meetings' summaries again now. A section you edited in Trilium is left alone.
 - The log is `~/Library/Logs/fluidmeet-to-trilium.log`.
 
 Settings are environment variables, listed at the top of [`fluidmeet-to-trilium`](fluidmeet-to-trilium). To set them for the scheduled job, add them to `EnvironmentVariables` in [the plist template](launchd/local.fluidmeet-to-trilium.plist.in) and run `./install.sh` again.
@@ -45,6 +46,8 @@ Settings are environment variables, listed at the top of [`fluidmeet-to-trilium`
 - `fluidmeet-voices forget NAME` removes a person.
 
 The store is `~/.local/share/fluidmeet-to-trilium/voices.json`.
+
+The scheduled job uses it before each summary: it learns the voices of the speakers named in the meeting, then names unnamed speakers whose voice it knows. A name found this way appears as "Carson (voice match)" in the summary. A speaker is named only when the voice scores at least 0.70 and beats the next closest person by 0.25. When you later name the speaker yourself, your name replaces the match. If voice matching fails, the summary is written without it.
 
 ## Behavior
 

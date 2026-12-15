@@ -13,6 +13,7 @@ fi
 
 mkdir -p "$HOME/.local/bin" "$HOME/Library/LaunchAgents"
 ln -sfn "$repo/fluidmeet-to-trilium" "$HOME/.local/bin/fluidmeet-to-trilium"
+ln -sfn "$repo/fluidmeet-voices" "$HOME/.local/bin/fluidmeet-voices"
 sed "s#__HOME__#$HOME#g" "$repo/launchd/$label.plist.in" > "$plist"
 
 launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
