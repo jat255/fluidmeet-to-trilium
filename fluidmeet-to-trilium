@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import html
 import json
 import os
@@ -193,9 +194,50 @@ def section(meeting_id: str, title: str, notes_html: str, start, end) -> str:
     )
 
 
+def fingerprint(m: dict) -> dict:
+    """The meeting details a summary depends on that you can change in FluidVoice later."""
+    return {"title": m.get("title") or "", "speakers": list(m.get("speakers") or [])}
+
+
+def section_text(content_html: str) -> str:
+    """Visible text of a section, so Trilium's own markup changes do not count as edits."""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", content_html))
+    return " ".join(text.split())
+
+
+def text_hash(content_html: str) -> str:
+    return hashlib.sha256(section_text(content_html).encode()).hexdigest()
+
+
+def find_section(content: str, meeting_id: str) -> tuple[int, int] | None:
+    """Start and end offsets of the meeting's collapsible section in a day note."""
+    marker = content.find(f"FluidVoice meeting {meeting_id}")
+    if marker < 0:
+        return None
+    start = content.rfind("<details", 0, marker)
+    end = content.find("</details>", marker)
+    if start < 0 or end < 0:
+        return None
+    return start, end + len("</details>")
+
+
+def load_state() -> dict:
+    if not STATE_FILE.exists():
+        return {}
+    data = json.loads(STATE_FILE.read_text())
+    if isinstance(data, list):  # a plain list of meeting ids: details are filled in on the next run
+        return {meeting_id: {} for meeting_id in data}
+    return data
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=1, sort_keys=True))
+
+
 def main() -> int:
     dry_run = "--dry-run" in sys.argv
-    done = set(json.loads(STATE_FILE.read_text())) if STATE_FILE.exists() else set()
+    state = load_state()
     agent = find_agent()
     token = None if dry_run else etapi_token()
 
@@ -212,7 +254,7 @@ def main() -> int:
     now = dt.datetime.now().astimezone()
     for m in reversed(list_meetings()):  # oldest first, so day notes stay in time order
         meeting_id = str(m.get("id", ""))
-        if not meeting_id or meeting_id in done:
+        if not meeting_id:
             continue
         start = parse_time(m.get("startedAt") or m.get("date"))
         end = parse_time(m.get("endedAt"))
@@ -220,27 +262,89 @@ def main() -> int:
             end = start + dt.timedelta(seconds=float(m["durationSeconds"]))
         if end and now - end < MIN_AGE:
             continue
-
         day = (start or now).date().isoformat()
-        try:
-            summary = summarize(transcript(meeting_id), agent)
-            title = m.get("title") or summary.get("title") or "Meeting"
-            block = section(meeting_id, title, summary["html"], start, end)
-            if dry_run:
-                print(f"--- {day}\n{block}\n")
-                continue
+        fp = fingerprint(m)
+        record = state.get(meeting_id)
 
-            day_note = json.loads(etapi("GET", f"/calendar/days/{day}", token))
-            content = etapi("GET", f"/notes/{day_note['noteId']}/content", token)
-            if f"FluidVoice meeting {meeting_id}" not in content:
-                etapi("PUT", f"/notes/{day_note['noteId']}/content", token, content + block)
-                log(f"added {meeting_id} ({title}) to {day}")
-            done.add(meeting_id)
-            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            STATE_FILE.write_text(json.dumps(sorted(done)))
+        try:
+            if record is None:
+                add_meeting(m, meeting_id, fp, day, start, end, agent, token, state, dry_run)
+            elif not dry_run:
+                update_meeting(m, meeting_id, fp, start, end, agent, token, state, record, now)
         except Exception as e:  # keep going; this meeting is retried next run
             log(f"failed on {meeting_id}: {e}")
     return 0
+
+
+def day_note_content(day: str, token: str) -> tuple[str, str]:
+    day_note = json.loads(etapi("GET", f"/calendar/days/{day}", token))
+    return day_note["noteId"], etapi("GET", f"/notes/{day_note['noteId']}/content", token)
+
+
+def add_meeting(m, meeting_id, fp, day, start, end, agent, token, state, dry_run) -> None:
+    summary = summarize(transcript(meeting_id), agent)
+    title = m.get("title") or summary.get("title") or "Meeting"
+    block = section(meeting_id, title, summary["html"], start, end)
+    if dry_run:
+        print(f"--- {day}\n{block}\n")
+        return
+    note_id, content = day_note_content(day, token)
+    if find_section(content, meeting_id) is None:
+        etapi("PUT", f"/notes/{note_id}/content", token, content + block)
+        log(f"added {meeting_id} ({title}) to {day}")
+    state[meeting_id] = {"day": day, "fingerprint": fp, "text_hash": text_hash(block)}
+    save_state(state)
+
+
+def update_meeting(m, meeting_id, fp, start, end, agent, token, state, record, now) -> None:
+    """Rewrite a meeting's section after you rename speakers or the meeting in FluidVoice.
+
+    The rewrite waits until the names have stayed the same for FLUIDMEET_MIN_AGE_MIN
+    minutes, so one rename session costs one new summary. A section you edited or
+    deleted in Trilium is left alone.
+    """
+    if "fingerprint" not in record:  # recorded before rewrites existed: adopt the current section as is
+        note_id, content = day_note_content(record.get("day") or (start or now).date().isoformat(), token)
+        span = find_section(content, meeting_id)
+        record.update(fingerprint=fp, text_hash=text_hash(content[span[0]:span[1]]) if span else None)
+        record.setdefault("day", (start or now).date().isoformat())
+        save_state(state)
+        return
+    if record["fingerprint"] == fp or record.get("text_hash") is None:
+        if record.pop("pending", None):
+            save_state(state)
+        return
+
+    pending = record.get("pending")
+    if not pending or pending["fingerprint"] != fp:
+        record["pending"] = {"fingerprint": fp, "since": now.isoformat()}
+        save_state(state)
+        return
+    if now - dt.datetime.fromisoformat(pending["since"]) < MIN_AGE:
+        return
+
+    note_id, content = day_note_content(record["day"], token)
+    span = find_section(content, meeting_id)
+    if span is None or text_hash(content[span[0]:span[1]]) != record["text_hash"]:
+        reason = "deleted" if span is None else "edited"
+        log(f"not updating {meeting_id}: its section was {reason} in Trilium")
+        record.update(fingerprint=fp, text_hash=None)
+        record.pop("pending", None)
+        save_state(state)
+        return
+
+    summary = summarize(transcript(meeting_id), agent)
+    title = m.get("title") or summary.get("title") or "Meeting"
+    block = section(meeting_id, title, summary["html"], start, end)
+    note_id, content = day_note_content(record["day"], token)  # read again: the summary took a while
+    span = find_section(content, meeting_id)
+    if span is None or text_hash(content[span[0]:span[1]]) != record["text_hash"]:
+        return  # changed while the summary was written; checked again next run
+    etapi("PUT", f"/notes/{note_id}/content", token, content[: span[0]] + block + content[span[1]:])
+    log(f"updated {meeting_id} ({title}) in {record['day']}")
+    record.update(fingerprint=fp, text_hash=text_hash(block))
+    record.pop("pending", None)
+    save_state(state)
 
 
 if __name__ == "__main__":
