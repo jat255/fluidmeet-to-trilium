@@ -12,8 +12,13 @@ Commands:
   fluidmeet-voices learn [MEETING_ID ...]   compute voiceprints for the named speakers in these
                                             meetings (default: every meeting that still has audio)
                                             and replace those meetings' earlier voiceprints
-  fluidmeet-voices match MEETING_ID         print JSON: unnamed speaker label -> {name, score, margin}
+  fluidmeet-voices match MEETING_ID         print JSON: speaker label -> {name, score, margin} for unnamed
+                                            speakers with a known voice, or {name, alias} for a name
+                                            that is an alias
   fluidmeet-voices people                   list stored people, meetings, and how consistent they are
+  fluidmeet-voices alias NAME PERSON        treat NAME as another name for PERSON (for example, the
+                                            name FluidVoice takes from your calendar)
+  fluidmeet-voices unalias NAME             make NAME its own person again
   fluidmeet-voices forget NAME              remove a person's voiceprints
 
 Audio comes from FluidVoice's Meetings folder, which FluidVoice deletes after the
@@ -152,9 +157,9 @@ def speaker_turn_voiceprints(meeting_id: str, extract: Extractor, names: set[str
 
 
 def load_store() -> dict:
-    if STORE.exists():
-        return json.loads(STORE.read_text())
-    return {"model": MODEL.name, "people": {}}
+    store = json.loads(STORE.read_text()) if STORE.exists() else {"model": MODEL.name, "people": {}}
+    store.setdefault("aliases", {})
+    return store
 
 
 def save_store(store: dict) -> None:
@@ -162,59 +167,74 @@ def save_store(store: dict) -> None:
     STORE.write_text(json.dumps(store))
 
 
+def canonical(store: dict, name: str) -> str:
+    return store["aliases"].get(name, name)
+
+
 def learn(prefixes: list[str]) -> None:
     ids = meeting_ids(prefixes)
     extract = Extractor()
     store = load_store()
     people: dict = store["people"]
+    known_before = set(people)
 
-    new: dict[str, dict[str, list[np.ndarray]]] = {}  # meeting -> name -> turn voiceprints
+    # meeting -> person -> (FluidVoice label, turn voiceprint) pairs
+    new: dict[str, dict[str, list[tuple[str, np.ndarray]]]] = {}
     for meeting_id in ids:
         print(f"{meeting_id[:8]}: reading audio", file=sys.stderr)
         named = speaker_turn_voiceprints(meeting_id, extract)
-        new[meeting_id] = {n: v for n, v in named.items() if not UNNAMED.match(n)}
+        by_person: dict[str, list] = {}
+        for label, vectors in named.items():
+            if not UNNAMED.match(label):
+                by_person.setdefault(canonical(store, label), []).extend((label, v) for v in vectors)
+        new[meeting_id] = by_person
 
-    # Each person's voice from every meeting being kept or learned, to check new turns against.
-    for meeting_id in ids:
+    for meeting_id in ids:  # learning a meeting again replaces its earlier voiceprints
         for name in people:
             people[name] = [s for s in people[name] if s["meeting"] != meeting_id]
-    voices: dict[str, list[np.ndarray]] = {n: [unit(s["v"]) for s in samples] for n, samples in people.items()}
-    for meeting_id, named in new.items():
-        for name, vectors in named.items():
-            voices.setdefault(name, []).extend(vectors)
 
-    for meeting_id, named in new.items():
-        for name, vectors in named.items():
+    for meeting_id, by_person in new.items():
+        for name, pairs in by_person.items():
             # Compare against the person's voice in other meetings when there is any, else this meeting.
             elsewhere = [unit(s["v"]) for s in people.get(name, [])] + [
-                v for other, n2 in new.items() if other != meeting_id for v in n2.get(name, [])
+                v for other, bp in new.items() if other != meeting_id for _, v in bp.get(name, [])
             ]
-            reference = centroid(elsewhere or vectors)
-            kept = [v for v in vectors if float(v @ reference) >= KEEP_SIMILARITY]
-            dropped = len(vectors) - len(kept)
+            reference = centroid(elsewhere or [v for _, v in pairs])
+            kept = [(label, v) for label, v in pairs if float(v @ reference) >= KEEP_SIMILARITY]
+            dropped = len(pairs) - len(kept)
             note = f", left out {dropped} that sound like someone else" if dropped else ""
             print(f"  {meeting_id[:8]} {name}: {len(kept)} turns{note}", file=sys.stderr)
             people.setdefault(name, []).extend(
-                {"meeting": meeting_id, "v": [round(float(x), 5) for x in v]} for v in kept
+                {"meeting": meeting_id, "label": label, "v": [round(float(x), 5) for x in v]} for label, v in kept
             )
     store["people"] = {n: s for n, s in people.items() if s}
     save_store(store)
 
+    # A new name that sounds like someone already known is probably the same person under another name.
+    for name in set(store["people"]) - known_before:
+        mine = centroid([s["v"] for s in store["people"][name]])
+        others = [(float(mine @ centroid([s["v"] for s in samples])), other)
+                  for other, samples in store["people"].items() if other != name]
+        if others:
+            score, other = max(others)
+            if score >= MATCH_SCORE:
+                print(f'hint: "{name}" sounds like "{other}" ({score:.2f}). If they are the same person, run: '
+                      f'fluidmeet-voices alias "{name}" "{other}"', file=sys.stderr)
+
 
 def match(prefix: str) -> dict:
+    """Unnamed speakers whose voice is known, and named speakers whose name is an alias."""
     (meeting_id,) = meeting_ids([prefix])
-    people = load_store()["people"]
-    if not people:
-        return {}
+    store = load_store()
     shown = json.loads(subprocess.run([FLUIDVOICE, "meet", "show", meeting_id, "--json"], check=True, capture_output=True, text=True).stdout)
     unnamed = {s for s in shown["speakers"] if UNNAMED.match(s)}
-    named_here = set(shown["speakers"]) - unnamed
-    if not unnamed:
-        return {}
-    voices = {n: centroid([s["v"] for s in samples]) for n, samples in people.items() if n not in named_here}
-    if not voices:
-        return {}
-    result = {}
+    named = set(shown["speakers"]) - unnamed
+    result = {label: {"name": canonical(store, label), "alias": True} for label in named if canonical(store, label) != label}
+
+    named_here = {canonical(store, label) for label in named}
+    voices = {n: centroid([s["v"] for s in samples]) for n, samples in store["people"].items() if n not in named_here}
+    if not unnamed or not voices:
+        return result
     claimed: dict[str, tuple[str, float]] = {}
     for label, vectors in speaker_turn_voiceprints(meeting_id, Extractor(), unnamed).items():
         scores = sorted(((float(centroid(vectors) @ v), n) for n, v in voices.items()), reverse=True)
@@ -231,16 +251,53 @@ def match(prefix: str) -> dict:
     return result
 
 
+def add_alias(name: str, person: str) -> None:
+    store = load_store()
+    person = canonical(store, person)
+    if name == person:
+        raise SystemExit(f'"{name}" is already "{person}"')
+    if name in store["aliases"].values():
+        raise SystemExit(f'"{name}" has its own aliases; make those aliases of "{person}" first')
+    store["aliases"][name] = person
+    moved = store["people"].pop(name, [])
+    store["people"].setdefault(person, []).extend(moved)
+    store["people"] = {n: s for n, s in store["people"].items() if s}
+    save_store(store)
+    print(f'"{name}" is now "{person}" (moved {len(moved)} voiceprints)')
+
+
+def remove_alias(name: str) -> None:
+    store = load_store()
+    person = store["aliases"].pop(name, None)
+    if person is None:
+        raise SystemExit(f'"{name}" is not an alias')
+    samples = store["people"].get(person, [])
+    moved = [s for s in samples if s.get("label") == name]
+    store["people"][person] = [s for s in samples if s.get("label") != name]
+    if moved:
+        store["people"][name] = moved
+    store["people"] = {n: s for n, s in store["people"].items() if s}
+    save_store(store)
+    print(f'"{name}" is its own person again ({len(moved)} voiceprints)')
+
+
 def report() -> None:
-    people = load_store()["people"]
-    for name, samples in sorted(people.items()):
+    store = load_store()
+    aliases_of: dict[str, list[str]] = {}
+    for alias, person in store["aliases"].items():
+        aliases_of.setdefault(person, []).append(alias)
+    for name, samples in sorted(store["people"].items()):
         by_meeting: dict[str, list] = {}
         for s in samples:
             by_meeting.setdefault(s["meeting"], []).append(s["v"])
         cents = {m: centroid(v) for m, v in by_meeting.items()}
         pairs = [float(cents[a] @ cents[b]) for i, a in enumerate(cents) for b in list(cents)[i + 1:]]
         agreement = f"agreement between meetings {min(pairs):.2f}-{max(pairs):.2f}" if pairs else "one meeting"
-        print(f"{name}: {len(samples)} turns from {len(by_meeting)} meeting{'s' if len(by_meeting) != 1 else ''} ({', '.join(m[:8] for m in by_meeting)}); {agreement}")
+        also = f" (also called {', '.join(sorted(aliases_of[name]))})" if name in aliases_of else ""
+        print(f"{name}{also}: {len(samples)} turns from {len(by_meeting)} meeting{'s' if len(by_meeting) != 1 else ''} "
+              f"({', '.join(m[:8] for m in by_meeting)}); {agreement}")
+    for person in sorted(set(aliases_of) - set(store["people"])):
+        print(f"{person} (also called {', '.join(sorted(aliases_of[person]))}): no voiceprints yet")
 
 
 def main() -> int:
@@ -256,6 +313,10 @@ def main() -> int:
         print(json.dumps(match(rest[0]), indent=1))
     elif command == "people":
         report()
+    elif command == "alias" and len(rest) == 2:
+        add_alias(*rest)
+    elif command == "unalias" and len(rest) == 1:
+        remove_alias(rest[0])
     elif command == "forget" and len(rest) == 1:
         store = load_store()
         if store["people"].pop(rest[0], None) is None:

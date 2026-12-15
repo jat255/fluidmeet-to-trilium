@@ -43,6 +43,7 @@ Settings are environment variables, listed at the top of [`fluidmeet-to-trilium`
 - `fluidmeet-voices learn [MEETING_ID ...]` learns from these meetings, or from every meeting that still has audio. Learning a meeting again replaces its earlier voiceprints, so run it after you rename speakers. Turns that do not sound like the same person in your other meetings are left out.
 - `fluidmeet-voices match MEETING_ID` prints which unnamed speakers sound like a known person.
 - `fluidmeet-voices people` lists the people it knows and how well their voiceprints agree between meetings.
+- `fluidmeet-voices alias NAME PERSON` treats NAME as another name for PERSON, for example the full name FluidVoice takes from your calendar. Voiceprints learned under either name belong to PERSON, and summaries use PERSON's name. `fluidmeet-voices unalias NAME` undoes it. When a new name sounds like someone already known, the job's log suggests the alias command.
 - `fluidmeet-voices forget NAME` removes a person.
 
 The store is `~/.local/share/fluidmeet-to-trilium/voices.json`.

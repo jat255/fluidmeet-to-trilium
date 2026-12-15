@@ -136,21 +136,34 @@ def run_voices(*args: str) -> str | None:
     if proc.returncode != 0:
         log(f"fluidmeet-voices {args[0]} failed: {proc.stderr.strip()[-500:]}")
         return None
+    for line in proc.stderr.splitlines():
+        if line.startswith("hint:"):
+            log(line)
     return proc.stdout
 
 
 def transcript_with_voices(meeting_id: str, speakers: list[str]) -> str:
-    """The transcript, after learning this meeting's named voices and naming known unnamed ones."""
+    """The transcript, after learning this meeting's named voices, naming known unnamed
+    speakers, and replacing alias names with the person's main name."""
     if any(not UNNAMED.match(s) for s in speakers):
         run_voices("learn", meeting_id)
-    matches = json.loads(run_voices("match", meeting_id) or "{}") if any(UNNAMED.match(s) for s in speakers) else {}
+    matches = json.loads(run_voices("match", meeting_id) or "{}")
     text = transcript(meeting_id)
-    for label, found in matches.items():
-        name = f"{found['name']} (voice match)"
+    names = {
+        label: found["name"] if found.get("alias") else f"{found['name']} (voice match)"
+        for label, found in matches.items()
+    }
+    for label, name in names.items():
         text = re.sub(rf"(?m)^(\[[\d:]+\] ){re.escape(label)}:", lambda m: f"{m.group(1)}{name}:", text)
-        text = re.sub(rf"(?m)^(Speakers:.*?)\b{re.escape(label)}\b", lambda m: f"{m.group(1)}{name}", text)
-    if matches:
-        log(f"{meeting_id[:8]}: voice matches " + ", ".join(f"{k} = {v['name']} ({v['score']})" for k, v in matches.items()))
+    text = re.sub(
+        r"(?m)^Speakers: (.*)$",
+        lambda m: "Speakers: " + ", ".join(names.get(s, s) for s in m.group(1).split(", ")),
+        text,
+        count=1,
+    )
+    voice = {k: v for k, v in matches.items() if not v.get("alias")}
+    if voice:
+        log(f"{meeting_id[:8]}: voice matches " + ", ".join(f"{k} = {v['name']} ({v['score']})" for k, v in voice.items()))
     return text
 
 
