@@ -49,7 +49,7 @@ Settings are environment variables, listed at the top of [`fluidmeet-to-trilium`
 
 The store is `~/.local/share/fluidmeet-to-trilium/voices.json`.
 
-The scheduled job uses it before each summary: it learns the voices of the speakers named in the meeting, then names unnamed speakers whose voice it knows. A name found this way appears as "Carson (voice match)" in the summary. A speaker is named only when the voice scores at least 0.70 and beats the next closest person by 0.25. When you later name the speaker yourself, your name replaces the match. If voice matching fails, the summary is written without it.
+The scheduled job uses it before each summary: it learns the voices of the speakers named in the meeting, then names unnamed speakers whose voice it knows. Each summary starts with a line that lists the speakers and says whether each name was entered in FluidVoice, recognized by voice, or not identified. A speaker is named only when the voice scores at least 0.70 and beats the next closest person by 0.25. When you later name the speaker yourself, your name replaces the match. If voice matching fails, the summary is written without it.
 
 ## Behavior
 
