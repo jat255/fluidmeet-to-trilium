@@ -14,6 +14,7 @@ Settings (environment variables, all optional):
   FLUIDMEET_MODEL   Model for summaries (default: the agent's own default)
   FLUIDMEET_SINCE   How far back to look for meetings (default 7d)
   FLUIDMEET_MIN_AGE_MIN  Minutes to wait after a meeting ends, so you can rename speakers (default 10)
+  FLUIDMEET_NOTIFY  "0" turns off macOS notifications (default on)
 
 The ETAPI token is read from the macOS Keychain item with service "trilium-etapi".
 
@@ -46,6 +47,8 @@ FLUIDVOICE = "/Applications/FluidVoice.app/Contents/Helpers/fluidvoice"
 VOICES = Path(__file__).resolve().parent / "fluidmeet-voices"
 TRILIUM_URL = os.environ.get("TRILIUM_URL", "http://localhost:37840").rstrip("/")
 STATE_FILE = Path.home() / ".local/state/fluidmeet-to-trilium/done.json"
+ERRORS_FILE = STATE_FILE.with_name("errors.json")
+NOTIFY = os.environ.get("FLUIDMEET_NOTIFY", "1") != "0"
 SINCE = os.environ.get("FLUIDMEET_SINCE", "7d")
 MIN_AGE = dt.timedelta(minutes=int(os.environ.get("FLUIDMEET_MIN_AGE_MIN", "10")))
 APPLE_EPOCH_OFFSET = 978307200  # seconds from 1970-01-01 to 2001-01-01
@@ -77,6 +80,33 @@ Omit "(Owner)" when no owner was named. Omit the section when there are no actio
 
 def log(msg: str) -> None:
     print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
+
+
+def notify(message: str, subtitle: str = "") -> None:
+    """Show a macOS notification. The text is passed as arguments, so quotes in it are safe."""
+    if not NOTIFY:
+        return
+    script = ('on run argv\n'
+              'display notification (item 1 of argv) with title "FluidMeet to Trilium" subtitle (item 2 of argv)\n'
+              'end run')
+    subprocess.run(["osascript", "-e", script, message, subtitle], capture_output=True)
+
+
+def notify_error(key: str, message: str) -> None:
+    """Notify about an error once, and again only when the error for this key changes."""
+    errors = json.loads(ERRORS_FILE.read_text()) if ERRORS_FILE.exists() else {}
+    if errors.get(key) != message:
+        notify(message, "Failed")
+        errors[key] = message
+        ERRORS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ERRORS_FILE.write_text(json.dumps(errors, indent=1))
+
+
+def clear_error(key: str) -> None:
+    if ERRORS_FILE.exists():
+        errors = json.loads(ERRORS_FILE.read_text())
+        if errors.pop(key, None) is not None:
+            ERRORS_FILE.write_text(json.dumps(errors, indent=1))
 
 
 def etapi_token() -> str:
@@ -293,10 +323,12 @@ def main() -> int:
             etapi("GET", "/app-info", token)
         except urllib.error.HTTPError as e:
             log(f"Trilium refused the request (HTTP {e.code}); check the ETAPI token in Keychain")
+            notify_error("trilium", f"Trilium refused the request (HTTP {e.code}). Check the ETAPI token in Keychain.")
             return 1
         except (urllib.error.URLError, ConnectionError):
             log("Trilium is not running; will retry next time")
             return 0
+        clear_error("trilium")
 
     redo = sys.argv[sys.argv.index("--redo") + 1:] if "--redo" in sys.argv else None
     now = dt.datetime.now().astimezone()
@@ -335,6 +367,11 @@ def main() -> int:
                 update_meeting(m, meeting_id, fp, start, end, agent, token, state, record, now)
         except Exception as e:  # keep going; this meeting is retried next run
             log(f"failed on {meeting_id}: {e}")
+            if not dry_run:
+                notify_error(meeting_id, f"{m.get('title') or meeting_id[:8]}: {e}")
+        else:
+            if not dry_run:
+                clear_error(meeting_id)
     return 0
 
 
@@ -344,6 +381,8 @@ def day_note_content(day: str, token: str) -> tuple[str, str]:
 
 
 def add_meeting(m, meeting_id, fp, day, start, end, agent, token, state, dry_run) -> None:
+    if not dry_run:
+        notify(m.get("title") or "Untitled meeting", "Writing summary")
     summary = summarize(transcript_with_voices(meeting_id, fp["speakers"]), agent)
     title = m.get("title") or summary.get("title") or "Meeting"
     block = section(meeting_id, title, summary["html"], start, end)
@@ -354,6 +393,7 @@ def add_meeting(m, meeting_id, fp, day, start, end, agent, token, state, dry_run
     if find_section(content, meeting_id) is None:
         etapi("PUT", f"/notes/{note_id}/content", token, content + block)
         log(f"added {meeting_id} ({title}) to {day}")
+        notify(title, f"Added to Trilium ({day})")
     state[meeting_id] = {"day": day, "fingerprint": fp, "text_hash": text_hash(block)}
     save_state(state)
 
@@ -394,11 +434,13 @@ def rewrite_section(m, meeting_id, fp, start, end, agent, token, state, record) 
     if span is None or text_hash(content[span[0]:span[1]]) != record.get("text_hash"):
         reason = "deleted" if span is None else "edited"
         log(f"not updating {meeting_id}: its section was {reason} in Trilium")
+        notify(f"{m.get('title') or meeting_id[:8]}: the section was {reason} in Trilium, so it was left as is.", "Not updated")
         record.update(fingerprint=fp, text_hash=None)
         record.pop("pending", None)
         save_state(state)
         return
 
+    notify(m.get("title") or "Untitled meeting", "Rewriting summary")
     summary = summarize(transcript_with_voices(meeting_id, fp["speakers"]), agent)
     title = m.get("title") or summary.get("title") or "Meeting"
     block = section(meeting_id, title, summary["html"], start, end)
@@ -408,6 +450,7 @@ def rewrite_section(m, meeting_id, fp, start, end, agent, token, state, record) 
         return  # changed while the summary was written; checked again next run
     etapi("PUT", f"/notes/{note_id}/content", token, content[: span[0]] + block + content[span[1]:])
     log(f"updated {meeting_id} ({title}) in {record['day']}")
+    notify(title, f"Updated in Trilium ({record['day']})")
     record.update(fingerprint=fp, text_hash=text_hash(block))
     record.pop("pending", None)
     save_state(state)

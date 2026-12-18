@@ -33,6 +33,7 @@ To stop the job: `launchctl bootout gui/$(id -u)/local.fluidmeet-to-trilium`.
 - `fluidmeet-to-trilium --dry-run` prints the summaries and changes nothing.
 - `fluidmeet-to-trilium --redo ID [ID ...]` writes these meetings' summaries again now. A section you edited in Trilium is left alone.
 - The log is `~/Library/Logs/fluidmeet-to-trilium.log`.
+- macOS notifications tell you when a summary starts, when a section is added to or updated in Trilium, when a section is not updated because you edited it, and when a meeting fails. A failure notifies once, and again only when the error changes. The notifications come from Script Editor, so allow notifications for Script Editor in System Settings if none show. Set `FLUIDMEET_NOTIFY=0` to turn them off.
 
 Settings are environment variables, listed at the top of [`fluidmeet-to-trilium`](fluidmeet-to-trilium). To set them for the scheduled job, add them to `EnvironmentVariables` in [the plist template](launchd/local.fluidmeet-to-trilium.plist.in) and run `./install.sh` again.
 
